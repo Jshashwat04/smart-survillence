@@ -55,7 +55,7 @@ def test_fire_feedback_is_saved_without_replacing_event_metadata():
         )
 
         db.refresh(event)
-        assert result == {"message": "Feedback saved", "feedback": "false_alarm"}
+        assert result == {"message": "Feedback saved", "feedback": "false_alarm", "dataset_saved": False}
         assert event.extra_data["max_confidence"] == 0.81
         assert _event_feedback(event) == "false_alarm"
         assert event.extra_data["human_feedback"]["username"] == "operator"

@@ -151,7 +151,7 @@ class FakeInnerDetector:
         self.is_loaded = True
         return True
 
-    def detect(self, frame):
+    def detect(self, frame, confidence_threshold=None):
         return [
             DetectionResult("Fire", 0.9, [1, 1, 50, 50], class_id=0),
             DetectionResult("person", 0.9, [1, 1, 50, 50], class_id=2),
@@ -217,7 +217,7 @@ class FakeCamera:
 
 
 class NoObjectsDetector:
-    def detect(self, frame):
+    def detect(self, frame, confidence_threshold=None):
         return []
 
 
@@ -225,7 +225,7 @@ class AlwaysFireDetector:
     def __init__(self):
         self.calls = 0
 
-    def detect(self, frame):
+    def detect(self, frame, confidence_threshold=None):
         self.calls += 1
         return [fire_box("fire", 0.9, (10, 10, 40, 40))]
 
@@ -350,7 +350,7 @@ def test_screen_fire_classification_requires_fire_box_inside_screen():
 
 def test_fire_crop_finds_screen_missed_by_full_frame_detector():
     class CropScreenDetector:
-        def detect(self, frame):
+        def detect(self, frame, confidence_threshold=None):
             height, width = frame.shape[:2]
             return [DetectionResult("cell phone", 0.9, [0, 0, width, height])]
 
@@ -427,3 +427,61 @@ def test_event_engine_stores_fire_and_smoke_events(monkeypatch):
     finally:
         db.close()
     assert any(p["type"] == "new_alert" for _, p in broadcasts)
+
+
+# -- Screen vs real fire: geometric bezel check --------------------------------
+
+def _scene_with_screen():
+    import cv2
+    frame = np.full((300, 400, 3), 120, dtype=np.uint8)
+    cv2.rectangle(frame, (100, 90), (300, 210), (15, 15, 15), -1)      # dark bezel
+    cv2.rectangle(frame, (115, 105), (285, 195), (40, 120, 255), -1)   # bright "fire" picture
+    return frame, (125, 112, 275, 188)
+
+
+def _scene_with_open_flame():
+    import cv2
+    frame = np.full((300, 400, 3), 120, dtype=np.uint8)
+    blob = np.zeros((300, 400), dtype=np.float32)
+    cv2.circle(blob, (200, 150), 45, 1.0, -1)
+    blob = cv2.GaussianBlur(blob, (0, 0), 18)
+    for channel, value in enumerate((30, 120, 255)):
+        frame[..., channel] = np.clip(frame[..., channel] * (1 - blob) + value * blob, 0, 255).astype(np.uint8)
+    return frame, (160, 105, 240, 195)
+
+
+def test_bezel_check_flags_fire_picture_framed_by_a_screen():
+    from app.ai.pipeline.screen_check import looks_like_screen_bezel
+    frame, box = _scene_with_screen()
+    assert looks_like_screen_bezel(frame, box) is True
+
+
+def test_bezel_check_does_not_hide_a_real_flame():
+    from app.ai.pipeline.screen_check import looks_like_screen_bezel
+    frame, box = _scene_with_open_flame()
+    assert looks_like_screen_bezel(frame, box) is False
+
+
+def test_bezel_check_never_raises_on_bad_input():
+    from app.ai.pipeline.screen_check import looks_like_screen_bezel
+    assert looks_like_screen_bezel(np.zeros((10, 10, 3), dtype=np.uint8), (0, 0, 5, 5)) is False
+
+
+def test_starting_a_camera_twice_while_it_opens_keeps_one_pipeline():
+    from app.ai.pipeline.pipeline_manager import PipelineManager
+
+    class Starting:
+        class state:
+            is_running = False
+        stopped = False
+        def is_alive(self):
+            return True
+        def stop(self):
+            Starting.stopped = True
+
+    manager = PipelineManager.__new__(PipelineManager)
+    existing = Starting()
+    manager._pipelines = {4: existing}
+    manager._detector = object()
+    assert manager.start_camera(4, "CAM-04", "0", []) is True
+    assert manager._pipelines[4] is existing and Starting.stopped is False

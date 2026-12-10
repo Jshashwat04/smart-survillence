@@ -3,6 +3,11 @@ import './camera-preview.css'
 import './camera-form.css'
 import './zone-editor.css'
 import { startFireAlarm, stopFireAlarm, testFireAlarm } from './fire-alarm'
+import { openMissedFire } from './missed-fire'
+import { enableNotifications, notificationsEnabled, notificationsSupported } from './notifications'
+import { mountGuardChip, mountGuardPage } from './guard'
+import { mountQualityPanel } from './quality'
+import { loadingSkeleton, setBusy } from './loading'
 
 type User = { username: string; full_name?: string; role: string }
 type Camera = { id: number; name: string; camera_id: string; source: string; location?: string; status: string; enabled: boolean }
@@ -28,6 +33,8 @@ let zoneDragStart: { x: number; y: number } | null = null
 let zoneDraft: { x: number; y: number }[] | null = null
 let pipelineStatuses: Record<string, PipelineStatus> = {}
 let statusPollTimer: number | null = null
+let dataLoaded = false
+const connectingCameras = new Map<number, number>() // camera id -> give-up time (ms)
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers)
@@ -57,39 +64,84 @@ function loginView() {
 }
 
 function renderShell() {
-  app.innerHTML = `<div class="app-shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">S<span>/</span>A</div><div><strong>SENTINEL<span>AI</span></strong><small>CONTROL ROOM</small></div></div><div class="side-label">Workspace</div><nav>${[['overview','⌂','Overview'],['cameras','◉','Cameras'],['alerts','!','Alerts'],['events','≋','Event log'],['analytics','◌','Analytics']].map(([id, icon, label]) => `<button class="nav-item ${activeView === id ? 'active' : ''}" data-view="${id}"><b>${icon}</b>${label}<span class="nav-count" data-count="${id}"></span></button>`).join('')}</nav><div class="sidebar-bottom"><div class="system-mini"><span class="pulse-dot"></span><div><strong>System nominal</strong><small>All services responding</small></div></div><button class="user-menu" id="logout"><span class="avatar">${escapeHtml((user?.full_name || user?.username || 'A').slice(0, 1).toUpperCase())}</span><span><strong>${escapeHtml(user?.full_name || user?.username || 'Operator')}</strong><small>${escapeHtml(user?.role || 'operator')}</small></span><b>↪</b></button></div></aside><main class="main-content"><header class="topbar"><div><p class="eyebrow">MONDAY · ${new Date().toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }).toUpperCase()}</p><h2 id="page-title">${pageTitle()}</h2></div><div class="top-actions"><span class="live-indicator"><i></i> LIVE</span><button class="icon-button" id="refresh" title="Refresh data">↻</button><div class="top-avatar">${escapeHtml((user?.full_name || user?.username || 'A').slice(0, 1).toUpperCase())}</div></div></header><section id="view"></section></main></div><div id="toast" class="toast"></div>`
+  app.innerHTML = `<div class="app-shell"><aside class="sidebar"><div class="brand"><div class="brand-mark">S<span>/</span>A</div><div><strong>SENTINEL<span>AI</span></strong><small>CONTROL ROOM</small></div></div><div class="side-label">Workspace</div><nav>${[['overview','⌂','Overview'],['cameras','◉','Cameras'],['alerts','!','Alerts'],['events','≋','Event log'],['analytics','◌','Analytics'],['guard','◍','Guard mode']].map(([id, icon, label]) => `<button class="nav-item ${activeView === id ? 'active' : ''}" data-view="${id}"><b>${icon}</b>${label}<span class="nav-count" data-count="${id}"></span></button>`).join('')}</nav><div class="sidebar-bottom"><div class="system-mini"><span class="pulse-dot"></span><div><strong>System nominal</strong><small>All services responding</small></div></div><button class="user-menu" id="logout"><span class="avatar">${escapeHtml((user?.full_name || user?.username || 'A').slice(0, 1).toUpperCase())}</span><span><strong>${escapeHtml(user?.full_name || user?.username || 'Operator')}</strong><small>${escapeHtml(user?.role || 'operator')}</small></span><b>↪</b></button></div></aside><main class="main-content"><header class="topbar"><div><p class="eyebrow">MONDAY · ${new Date().toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }).toUpperCase()}</p><h2 id="page-title">${pageTitle()}</h2></div><div class="top-actions"><span class="live-indicator"><i></i> LIVE</span><button class="icon-button" id="refresh" title="Refresh data">↻</button><div class="top-avatar">${escapeHtml((user?.full_name || user?.username || 'A').slice(0, 1).toUpperCase())}</div></div></header><section id="view"></section></main></div><div id="toast" class="toast"></div>`
   document.querySelectorAll<HTMLButtonElement>('[data-view]').forEach(button => button.onclick = () => { activeView = button.dataset.view || 'overview'; renderShell(); renderCurrentView() })
   document.querySelector<HTMLButtonElement>('#logout')!.onclick = logout
-  document.querySelector<HTMLButtonElement>('#refresh')!.onclick = () => loadData(true)
+  document.querySelector<HTMLButtonElement>('#refresh')!.onclick = async event => { const done = setBusy(event.currentTarget as HTMLButtonElement); try { await loadData(true) } finally { done() } }
   renderCurrentView()
   startStatusPolling()
   const refreshButton = document.querySelector<HTMLButtonElement>('#refresh')
   if (refreshButton && !document.querySelector('#test-alarm')) {
     const testButton = document.createElement('button')
     testButton.id = 'test-alarm'
-    testButton.className = refreshButton.className
+    testButton.className = 'test-alarm-button'
     testButton.textContent = 'Test alarm'
     testButton.onclick = () => testFireAlarm()
     refreshButton.after(testButton)
+    const missedButton = document.createElement('button')
+    missedButton.id = 'missed-fire'
+    missedButton.className = 'missed-fire-button'
+    missedButton.textContent = 'Missed fire'
+    missedButton.title = 'Report a fire or smoke the system did not alert on, so it can learn from it'
+    missedButton.onclick = () => openMissedFire({
+      cameras: cameras.filter(camera => pipelineStatuses[String(camera.id)]?.is_running).map(camera => ({ id: camera.id, name: camera.name })),
+      request,
+      notify: setMessage,
+    })
+    testButton.after(missedButton)
+    if (notificationsSupported()) {
+      const notifyButton = document.createElement('button')
+      notifyButton.id = 'notify-toggle'
+      notifyButton.className = 'missed-fire-button'
+      const label = () => { notifyButton.textContent = notificationsEnabled() ? 'Notifications on' : 'Enable notifications' }
+      label()
+      notifyButton.title = 'Show a desktop/phone notification for alarms when this tab is in the background'
+      notifyButton.onclick = async () => {
+        const done = setBusy(notifyButton)
+        const ok = await enableNotifications().finally(done)
+        label()
+        if (!ok) setMessage('Notifications are blocked. Allow them in the browser site settings.')
+      }
+      missedButton.after(notifyButton)
+    }
   }
   startFireAlarm(
     () => request<{ items: Alert[] }>('/alerts?page_size=20'),
-    (alertId, label) => request(`/alerts/${alertId}/feedback`, {
+    (alertId, label, note) => request(`/alerts/${alertId}/feedback`, {
       method: 'PATCH',
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({ label, note: note || null }),
     }),
+    () => { void request('/guard/acknowledge', { method: 'POST' }).catch(() => undefined) },
   )
 }
 
-function pageTitle() { return ({ overview: 'Operations overview', cameras: 'Camera network', alerts: 'Alert queue', events: 'Event log', analytics: 'Analytics' } as Record<string, string>)[activeView] }
+function mountExtras(view: HTMLElement) {
+  if (activeView === 'guard') {
+    const root = view.querySelector<HTMLElement>('#guard-root')
+    if (root) void mountGuardPage(root, request, setMessage)
+    return
+  }
+  if (activeView !== 'overview' && activeView !== 'analytics') return
+  const panel = document.createElement('section')
+  panel.className = 'panel q-panel'
+  view.appendChild(panel)
+  void mountQualityPanel(panel, request)
+  if (activeView === 'overview') {
+    const chip = document.createElement('div')
+    view.prepend(chip)
+    void mountGuardChip(chip, request, () => { activeView = 'guard'; renderShell() })
+  }
+}
+
+function pageTitle() { return ({ overview: 'Operations overview', cameras: 'Camera network', alerts: 'Alert queue', events: 'Event log', analytics: 'Analytics', guard: 'Guard mode' } as Record<string, string>)[activeView] }
 function visibleCameras() { return cameras.filter(camera => camera.enabled) }
 function visibleActiveCameraCount() { return visibleCameras().filter(camera => pipelineStatuses[String(camera.id)]?.is_running).length }
 function cameraLayoutClass() { return visibleCameras().length === 1 ? 'single-camera' : '' }
-function renderCurrentView() { const view = document.querySelector('#view'); if (!view) return; if (activeView === 'overview') view.innerHTML = overviewView(); if (activeView === 'cameras') view.innerHTML = camerasView(); if (activeView === 'alerts') view.innerHTML = alertsView(); if (activeView === 'events') view.innerHTML = eventsView(); if (activeView === 'analytics') view.innerHTML = analyticsView(); bindViewActions(); bindZoneButtons(); bindAlertFeedbackActions() }
+function renderCurrentView() { const view = document.querySelector('#view'); if (!view) return; if (!dataLoaded && activeView !== 'guard') { view.innerHTML = loadingSkeleton(); return }; if (activeView === 'overview') view.innerHTML = overviewView(); if (activeView === 'cameras') view.innerHTML = camerasView(); if (activeView === 'alerts') view.innerHTML = alertsView(); if (activeView === 'events') view.innerHTML = eventsView(); if (activeView === 'analytics') view.innerHTML = analyticsView(); if (activeView === 'guard') view.innerHTML = '<div id="guard-root"></div>'; bindViewActions(); bindZoneButtons(); bindAlertFeedbackActions(); mountExtras(view as HTMLElement) }
 
 function overviewView() { return `<div class="view-intro"><div><p class="eyebrow accent">SITUATION REPORT</p><p class="lead">Your network is watching. Here is the signal worth your attention.</p></div><span class="updated">Updated just now</span></div><div class="metric-grid">${metric('Cameras online', `${visibleActiveCameraCount()} / ${visibleCameras().length}`, '↗', 'healthy')}${metric('Active alerts', String(summary?.active_alerts || 0), '!', summary?.active_alerts ? 'warning' : 'healthy')}${metric('Events today', String(summary?.events_today || 0), '≋', 'neutral')}${metric('People detected', String(summary?.current_people_detected || 0), '◉', 'neutral')}</div><div class="content-grid"><section class="panel camera-panel"><div class="panel-heading"><div><p class="eyebrow">LIVE NETWORK</p><h3>Camera feeds</h3></div><button class="text-button" data-view-link="cameras">View all ↗</button></div><div class="camera-list ${cameraLayoutClass()}">${visibleCameras().slice(0, 4).map(cameraCard).join('') || emptyState('No cameras configured yet.')}</div></section><section class="panel alert-panel"><div class="panel-heading"><div><p class="eyebrow">RESPONSE QUEUE</p><h3>Latest alerts</h3></div><button class="text-button" data-view-link="alerts">Open queue ↗</button></div>${alerts.slice(0, 4).map(alertRow).join('') || emptyState('No alerts in the queue.')}</section></div>` }
 function metric(label: string, value: string, icon: string, tone: string) { return `<article class="metric-card"><div class="metric-top"><span>${label}</span><b class="metric-icon ${tone}">${icon}</b></div><strong ${label === 'People detected' ? 'data-person-total' : ''}>${value}</strong><small>${label === 'Cameras online' ? 'network availability' : label === 'Active alerts' ? 'requiring review' : 'across all cameras'}</small></article>` }
-function cameraCard(camera: Camera) { const pipeline = pipelineStatuses[String(camera.id)]; const online = Boolean(pipeline?.is_running); const people = online ? pipeline?.current_person_count ?? 0 : '—'; return `<article class="camera-card"><div class="camera-preview ${online ? 'online' : ''}">${online ? `<img src="${apiRoot}/surveillance/stream/${camera.id}" alt="${escapeHtml(camera.name)} live feed" onerror="this.style.display='none'">` : `<div class="offline-art"><span>OFFLINE</span><small>Stream inactive</small></div>`}<span class="camera-status ${online ? 'on' : ''}"><i></i>${online ? 'LIVE' : 'OFFLINE'}</span><span class="camera-id">${escapeHtml(camera.camera_id)}</span></div><div class="camera-meta"><div><strong>${escapeHtml(camera.name)}</strong><small>${escapeHtml(camera.location || 'Location not set')}</small><small class="person-count" data-person-count="${camera.id}">People now: ${people}</small><small class="person-count" data-object-count="${camera.id}">Objects now: —</small></div><div class="camera-actions"><button class="small-action" data-zone-camera="${camera.id}" ${online ? '' : 'disabled title="Start the camera before setting zones"'}>Zones</button><button class="small-action" data-camera-action="${online ? 'stop' : 'start'}" data-camera-id="${camera.id}">${online ? 'Stop' : 'Start'}</button></div></div></article>` }
+function cameraCard(camera: Camera) { const pipeline = pipelineStatuses[String(camera.id)]; const online = Boolean(pipeline?.is_running); const people = online ? pipeline?.current_person_count ?? 0 : '—'; const connecting = !online && (connectingCameras.get(camera.id) ?? 0) > Date.now(); return `<article class="camera-card"><div class="camera-preview ${online ? 'online' : ''} ${connecting ? 'connecting' : ''}">${online ? `<img src="${apiRoot}/surveillance/stream/${camera.id}" alt="${escapeHtml(camera.name)} live feed" onload="this.parentElement.classList.add('feed-ready')" onerror="this.style.display='none';this.parentElement.classList.add('feed-ready')">` : `<div class="offline-art"><span>OFFLINE</span><small>Stream inactive</small></div>`}<span class="camera-status ${online ? 'on' : ''}"><i></i>${online ? 'LIVE' : 'OFFLINE'}</span><span class="camera-id">${escapeHtml(camera.camera_id)}</span></div><div class="camera-meta"><div><strong>${escapeHtml(camera.name)}</strong><small>${escapeHtml(camera.location || 'Location not set')}</small><small class="person-count" data-person-count="${camera.id}">People now: ${people}</small><small class="person-count" data-object-count="${camera.id}">Objects now: —</small></div><div class="camera-actions"><button class="small-action" data-zone-camera="${camera.id}" ${online ? '' : 'disabled title="Start the camera before setting zones"'}>Zones</button><button class="small-action" data-camera-action="${online ? 'stop' : 'start'}" data-camera-id="${camera.id}">${online ? 'Stop' : 'Start'}</button></div></div></article>` }
 function alertRow(alert: Alert) { return `<div class="alert-row"><span class="severity-bar ${severityClass(alert.severity)}"></span><div><strong>${escapeHtml(alert.title || alert.event_type || 'Security alert')}</strong><small>${escapeHtml(alert.camera_name || 'Unknown camera')} · ${formatDate(alert.created_at)}</small></div><span class="severity-pill ${severityClass(alert.severity)}">${escapeHtml(alert.severity)}</span></div>` }
 function nextCameraId() { const highest = cameras.reduce((current, camera) => { const match = camera.camera_id.match(/^CAM-(\d+)$/i); return match ? Math.max(current, Number(match[1])) : current }, 0); return `CAM-${String(highest + 1).padStart(2, '0')}` }
 function camerasView() { return `<div class="view-intro"><div><p class="eyebrow accent">NETWORK INVENTORY</p><p class="lead">Control every source from one calm, legible surface.</p></div><button class="primary-button compact" id="add-camera">+ Add camera</button></div><div class="camera-grid ${cameraLayoutClass()}">${visibleCameras().map(cameraCard).join('') || emptyState('No cameras configured yet.')}</div><dialog class="camera-dialog" id="camera-dialog" aria-labelledby="camera-dialog-title"><form id="camera-form"><div class="dialog-heading"><div><p class="eyebrow accent">CAMERA SETUP</p><h3 id="camera-dialog-title">Connect an RTSP camera</h3></div><button class="dialog-close" type="button" id="close-camera-dialog" aria-label="Close">×</button></div><label>Camera name<input name="name" required maxlength="128" placeholder="Office entrance"></label><label>Camera ID<input name="camera_id" required maxlength="32" value="${nextCameraId()}" pattern="[A-Za-z0-9_\\-]+" title="Use letters, numbers, hyphens, or underscores."></label><label>RTSP stream address<input name="source" required type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="rtsp://camera-or-recorder:554/..." pattern="rtsps?://.+" title="Enter an address beginning with rtsp:// or rtsps://."></label><p class="dialog-hint">The address is saved in the app database. If it contains a username or password, anyone with database access may be able to read it. Keep credentials private and don’t share them in chat.</p><label>Location <span class="optional-label">Optional</span><input name="location" maxlength="256" placeholder="Office entrance"></label><div class="dialog-actions"><button class="secondary-button" type="button" id="cancel-camera">Cancel</button><button class="primary-button compact" id="save-camera" type="submit">Add camera</button></div></form></dialog>` }
@@ -99,7 +151,7 @@ function alertFeedbackControls(alert: Alert) {
     const label = alert.feedback === 'correct' ? 'Correct' : 'False alarm'
     return `<small class="feedback-status">Feedback: ${label}</small>`
   }
-  return `<div class="alert-feedback-buttons"><button class="row-action" data-alert-feedback="${alert.id}" data-feedback-label="correct">Correct</button><button class="row-action" data-alert-feedback="${alert.id}" data-feedback-label="false_alarm">False alarm</button></div>`
+  return `<input class="alert-note" data-alert-note="${alert.id}" maxlength="500" placeholder="Note (optional)"><div class="alert-feedback-buttons"><button class="row-action" data-alert-feedback="${alert.id}" data-feedback-label="correct">Correct</button><button class="row-action" data-alert-feedback="${alert.id}" data-feedback-label="false_alarm">False alarm</button></div>`
 }
 function alertsView() { return `<div class="toolbar"><div class="filter-tabs"><button class="filter active">All <span>${alerts.length}</span></button><button class="filter">New <span>${alerts.filter(a => a.status === 'NEW').length}</span></button><button class="filter">Critical <span>${alerts.filter(a => a.severity === 'CRITICAL').length}</span></button></div></div><section class="panel table-panel"><div class="table-heading"><span>Alert</span><span>Camera</span><span>Severity</span><span>Time</span><span>Action</span></div>${alerts.map(alert => `<div class="table-row"><div><strong>${escapeHtml(alert.title || alert.event_type || 'Security alert')}</strong><small>${escapeHtml(alert.description || '')}</small></div><span>${escapeHtml(alert.camera_name || '—')}</span><span class="severity-pill ${severityClass(alert.severity)}">${escapeHtml(alert.severity)}</span><span>${formatDate(alert.created_at)}</span><div class="alert-actions">${alertFeedbackControls(alert)}<button class="row-action" data-alert-id="${alert.id}" ${alert.status !== 'NEW' ? 'disabled' : ''}>${alert.status === 'NEW' ? 'Acknowledge' : alert.status}</button></div></div>`).join('') || emptyState('No alerts match the current filters.')}</section>` }
 function eventsView() { return `<section class="panel table-panel"><div class="table-heading event-columns"><span>Event</span><span>Camera</span><span>Severity</span><span>Timestamp</span><span>Status</span></div>${events.map(event => `<div class="table-row event-columns"><div><strong>${escapeHtml(event.event_type)}</strong><small>${escapeHtml(event.description || '')}</small></div><span>${escapeHtml(event.camera_name || '—')}</span><span class="severity-pill ${severityClass(event.severity)}">${escapeHtml(event.severity)}</span><span>${formatDate(event.timestamp)}</span><span class="status-text">${escapeHtml(event.status || 'active')}</span></div>`).join('') || emptyState('No events recorded yet.')}</section>` }
@@ -113,17 +165,18 @@ function bindAlertFeedbackActions() {
       const label = button.dataset.feedbackLabel
       const alertId = Number(button.dataset.alertFeedback)
       if ((label !== 'correct' && label !== 'false_alarm') || !Number.isInteger(alertId)) return
-      button.disabled = true
+      const done = setBusy(button)
       try {
+        const note = document.querySelector<HTMLInputElement>(`[data-alert-note="${alertId}"]`)?.value.trim() || null
         await request(`/alerts/${alertId}/feedback`, {
           method: 'PATCH',
-          body: JSON.stringify({ label }),
+          body: JSON.stringify({ label, note }),
         })
         setMessage('Feedback saved')
         await loadData()
       } catch (error) {
         setMessage(error instanceof Error ? error.message : 'Could not save feedback', true)
-        button.disabled = false
+        done()
       }
     }
   })
@@ -328,10 +381,10 @@ function renderZoneList() {
 
 function startStatusPolling() { if (statusPollTimer !== null) return; void refreshPipelineStatuses(); statusPollTimer = window.setInterval(() => { void refreshPipelineStatuses() }, 2000) }
 function stopStatusPolling() { if (statusPollTimer !== null) window.clearInterval(statusPollTimer); statusPollTimer = null }
-async function refreshPipelineStatuses() { try { pipelineStatuses = await request<Record<string, PipelineStatus>>('/surveillance/status'); renderLivePersonCounts() } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not load camera status', true) } }
+async function refreshPipelineStatuses() { try { pipelineStatuses = await request<Record<string, PipelineStatus>>('/surveillance/status'); let changed = false; connectingCameras.forEach((until, id) => { if (pipelineStatuses[String(id)]?.is_running || until <= Date.now()) { connectingCameras.delete(id); changed = true } }); if (changed && (activeView === 'cameras' || activeView === 'overview')) renderCurrentView(); else renderLivePersonCounts() } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not load camera status', true) } }
 function renderLivePersonCounts() { const total = Object.values(pipelineStatuses).reduce((count, status) => count + (status.is_running ? status.current_person_count : 0), 0); const totalNode = document.querySelector('[data-person-total]'); if (totalNode) totalNode.textContent = String(total); document.querySelectorAll<HTMLElement>('[data-person-count]').forEach(node => { const status = pipelineStatuses[node.dataset.personCount || '']; node.textContent = `People now: ${status?.is_running ? status.current_person_count : '—'}` }); document.querySelectorAll<HTMLElement>('[data-object-count]').forEach(node => { const status = pipelineStatuses[node.dataset.objectCount || '']; const objects = Object.entries(status?.current_object_counts || {}).filter(([, count]) => count > 0).map(([name, count]) => `${name}: ${count}`).join(', '); node.textContent = `Objects now: ${status?.is_running ? objects || 'none' : '—'}` }) }
-async function loadData(showToast = false) { try { const [summaryResult, camerasResult, alertsResult, eventsResult, pipelineResult] = await Promise.all([request<Summary>('/analytics/summary'), request<Camera[]>('/cameras'), request<{ items: Alert[] }>('/alerts?page_size=50'), request<{ items: Event[] }>('/events?page_size=50'), request<Record<string, PipelineStatus>>('/surveillance/status')]); summary = summaryResult; cameras = camerasResult; alerts = alertsResult.items; events = eventsResult.items; pipelineStatuses = pipelineResult; renderCurrentView(); renderLivePersonCounts(); const count = alerts.filter(alert => alert.status === 'NEW').length; const alertCount = document.querySelector('[data-count="alerts"]'); if (alertCount) alertCount.textContent = count ? String(count) : ''; if (showToast) setMessage('Control room refreshed') } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not load data', true) } }
-function bindViewActions() { document.querySelectorAll<HTMLElement>('[data-view-link]').forEach(link => link.onclick = () => { activeView = link.dataset.viewLink || 'overview'; renderShell() }); document.querySelectorAll<HTMLButtonElement>('[data-camera-action]').forEach(button => button.onclick = async () => { button.disabled = true; try { await request(`/cameras/${button.dataset.cameraId}/${button.dataset.cameraAction}`, { method: 'POST' }); await loadData(true) } catch (error) { setMessage(error instanceof Error ? error.message : 'Camera action failed', true); button.disabled = false } }); document.querySelectorAll<HTMLButtonElement>('[data-alert-id]').forEach(button => button.onclick = async () => { try { await request(`/alerts/${button.dataset.alertId}/acknowledge`, { method: 'PATCH', body: JSON.stringify({}) }); await loadData(true) } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not acknowledge alert', true) } }); const dialog = document.querySelector<HTMLDialogElement>('#camera-dialog'); document.querySelector<HTMLButtonElement>('#add-camera')?.addEventListener('click', () => dialog?.showModal()); document.querySelector<HTMLButtonElement>('#close-camera-dialog')?.addEventListener('click', () => dialog?.close()); document.querySelector<HTMLButtonElement>('#cancel-camera')?.addEventListener('click', () => dialog?.close()); dialog?.addEventListener('click', event => { if (event.target === dialog) dialog.close() }); document.querySelector<HTMLFormElement>('#camera-form')?.addEventListener('submit', async event => { event.preventDefault(); const form = event.currentTarget as HTMLFormElement; const fields = new FormData(form); const submit = document.querySelector<HTMLButtonElement>('#save-camera'); if (submit) { submit.disabled = true; submit.textContent = 'Adding...' } try { await request<Camera>('/cameras', { method: 'POST', body: JSON.stringify({ name: fields.get('name'), camera_id: fields.get('camera_id'), source: fields.get('source'), source_type: 'rtsp', location: fields.get('location') || null, enabled: true, detection_enabled: true, tracking_enabled: true }) }); dialog?.close(); setMessage('Camera added. Start it to view the live feed.'); await loadData() } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not add camera', true) } finally { if (submit) { submit.disabled = false; submit.textContent = 'Add camera' } } }) }
+async function loadData(showToast = false) { try { const [summaryResult, camerasResult, alertsResult, eventsResult, pipelineResult] = await Promise.all([request<Summary>('/analytics/summary'), request<Camera[]>('/cameras'), request<{ items: Alert[] }>('/alerts?page_size=50'), request<{ items: Event[] }>('/events?page_size=50'), request<Record<string, PipelineStatus>>('/surveillance/status')]); summary = summaryResult; cameras = camerasResult; dataLoaded = true; alerts = alertsResult.items; events = eventsResult.items; pipelineStatuses = pipelineResult; renderCurrentView(); renderLivePersonCounts(); const count = alerts.filter(alert => alert.status === 'NEW').length; const alertCount = document.querySelector('[data-count="alerts"]'); if (alertCount) alertCount.textContent = count ? String(count) : ''; if (showToast) setMessage('Control room refreshed') } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not load data', true); if (!dataLoaded) { dataLoaded = true; renderCurrentView() } } }
+function bindViewActions() { document.querySelectorAll<HTMLElement>('[data-view-link]').forEach(link => link.onclick = () => { activeView = link.dataset.viewLink || 'overview'; renderShell() }); document.querySelectorAll<HTMLButtonElement>('[data-camera-action]').forEach(button => button.onclick = async () => { const starting = button.dataset.cameraAction === 'start'; const done = setBusy(button, starting ? 'Starting...' : 'Stopping...'); try { await request(`/cameras/${button.dataset.cameraId}/${button.dataset.cameraAction}`, { method: 'POST' }); if (starting) connectingCameras.set(Number(button.dataset.cameraId), Date.now() + 25000); else connectingCameras.delete(Number(button.dataset.cameraId)); await loadData(true) } catch (error) { setMessage(error instanceof Error ? error.message : 'Camera action failed', true); done() } }); document.querySelectorAll<HTMLButtonElement>('[data-alert-id]').forEach(button => button.onclick = async () => { const done = setBusy(button, 'Saving...'); try { await request(`/alerts/${button.dataset.alertId}/acknowledge`, { method: 'PATCH', body: JSON.stringify({}) }); await loadData(true) } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not acknowledge alert', true); done() } }); const dialog = document.querySelector<HTMLDialogElement>('#camera-dialog'); document.querySelector<HTMLButtonElement>('#add-camera')?.addEventListener('click', () => dialog?.showModal()); document.querySelector<HTMLButtonElement>('#close-camera-dialog')?.addEventListener('click', () => dialog?.close()); document.querySelector<HTMLButtonElement>('#cancel-camera')?.addEventListener('click', () => dialog?.close()); dialog?.addEventListener('click', event => { if (event.target === dialog) dialog.close() }); document.querySelector<HTMLFormElement>('#camera-form')?.addEventListener('submit', async event => { event.preventDefault(); const form = event.currentTarget as HTMLFormElement; const fields = new FormData(form); const submit = document.querySelector<HTMLButtonElement>('#save-camera'); if (submit) { submit.disabled = true; submit.textContent = 'Adding...' } try { await request<Camera>('/cameras', { method: 'POST', body: JSON.stringify({ name: fields.get('name'), camera_id: fields.get('camera_id'), source: fields.get('source'), source_type: 'rtsp', location: fields.get('location') || null, enabled: true, detection_enabled: true, tracking_enabled: true }) }); dialog?.close(); setMessage('Camera added. Start it to view the live feed.'); await loadData() } catch (error) { setMessage(error instanceof Error ? error.message : 'Could not add camera', true) } finally { if (submit) { submit.disabled = false; submit.textContent = 'Add camera' } } }) }
 function logout() { stopStatusPolling(); stopFireAlarm(); token = null; user = null; localStorage.removeItem('sentinel_token'); localStorage.removeItem('sentinel_user'); loginView() }
 
 document.addEventListener('keydown', event => {

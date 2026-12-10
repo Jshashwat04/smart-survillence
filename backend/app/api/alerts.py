@@ -10,6 +10,8 @@ from app.database.base import get_db
 from app.models.alert import Alert
 from app.models.event import Event
 from app.schemas.alert import AlertResponse, AlertAcknowledge, AlertFeedback
+import logging
+from app.services.feedback_dataset import record_feedback
 
 logger = logging.getLogger("sentinelai.api.alerts")
 router = APIRouter(prefix="/alerts", tags=["Alerts"])
@@ -96,10 +98,32 @@ def submit_alert_feedback(
         "label": data.label,
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "username": current_user.username,
+        "note": (data.note or "").strip() or None,
     }
     alert.event.extra_data = extra_data
+    if alert.status == "NEW":
+        # Answering the alert counts as acknowledging it
+        alert.status = "ACKNOWLEDGED"
+        alert.acknowledged_by = current_user.username
+        alert.acknowledged_at = datetime.now(timezone.utc)
     db.commit()
-    return {"message": "Feedback saved", "feedback": data.label}
+    dataset_saved = False
+    try:
+        camera = getattr(alert.event, "camera", None)
+        record = record_feedback(
+            event_id=alert.event.id,
+            event_type=alert.event.event_type,
+            camera_id=getattr(camera, "camera_id", None) or str(alert.event.camera_id),
+            extra_data=extra_data,
+            answer=data.label,
+            note=data.note,
+            username=current_user.username,
+            event_time=alert.event.timestamp,
+        )
+        dataset_saved = record is not None
+    except Exception as exc:
+        logging.getLogger("sentinelai.alerts").warning("Could not write training sample: %s", exc)
+    return {"message": "Feedback saved", "feedback": data.label, "dataset_saved": dataset_saved}
 
 
 @router.patch("/{alert_id}/resolve")

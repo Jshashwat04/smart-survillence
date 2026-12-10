@@ -1,11 +1,12 @@
 import './fire-alarm.css'
+import { notifyAlarm } from './notifications'
 
 type FeedbackLabel = 'correct' | 'false_alarm'
 type AlarmAlert = { id: number; title?: string; event_type?: string; camera_name?: string; status?: string; feedback?: FeedbackLabel | null }
 type Fetcher = () => Promise<{ items: AlarmAlert[] }>
-type FeedbackSubmitter = (alertId: number, label: FeedbackLabel) => Promise<unknown>
+type FeedbackSubmitter = (alertId: number, label: FeedbackLabel, note: string) => Promise<unknown>
 
-const POLL_MS = 3000
+const POLL_MS = 1500
 let timer: number | null = null
 let seenIds: Set<number> | null = null
 let audio: AudioContext | null = null
@@ -13,12 +14,23 @@ let sirenTimer: number | null = null
 let screenBellTimer: number | null = null
 let screenBellsRemaining = 0
 let banner: HTMLElement | null = null
+let guardBannerShowing = false
+let onGuardAcknowledged: (() => void) | null = null
 
 function isScreenFire(a: AlarmAlert) {
   return (a.event_type || '').toUpperCase() === 'SCREEN_FIRE_SUSPECTED'
 }
 
+function isGuardAlert(a: AlarmAlert) {
+  return (a.event_type || '').toUpperCase().startsWith('GUARD_')
+}
+
+function isTamper(a: AlarmAlert) {
+  return (a.event_type || '').toUpperCase() === 'CAMERA_TAMPER'
+}
+
 function isFireOrSmoke(a: AlarmAlert) {
+  if (isGuardAlert(a) || isTamper(a)) return true
   const text = `${a.event_type || ''} ${a.title || ''}`.toUpperCase()
   return text.includes('FIRE') || text.includes('SMOKE')
 }
@@ -107,6 +119,9 @@ function ringScreenWarningBells() {
 
 function showBanner(alert: AlarmAlert, submitFeedback?: FeedbackSubmitter) {
   const screenFire = isScreenFire(alert)
+  const tamper = isTamper(alert)
+  const guard = isGuardAlert(alert) || tamper  // both re-arm on Acknowledge
+  guardBannerShowing = guard
   const isFire = `${alert.event_type || ''} ${alert.title || ''}`.toUpperCase().includes('FIRE')
   if (!banner) {
     banner = document.createElement('div')
@@ -116,7 +131,14 @@ function showBanner(alert: AlarmAlert, submitFeedback?: FeedbackSubmitter) {
   banner.className = `fire-alarm-banner${screenFire ? ' screen-fire-warning' : ''}`
   banner.innerHTML = ''
   const text = document.createElement('span')
-  if (screenFire) {
+  if (tamper) {
+    text.textContent = `CAMERA TAMPERING: ${alert.camera_name || 'Unknown camera'} may be covered, blurred or moved. Check it now.`
+  } else if (guard) {
+    const camera = alert.camera_name || 'Unknown camera'
+    text.textContent = (alert.event_type || '').toUpperCase() === 'GUARD_PERSON'
+      ? `GUARD MODE: person detected - ${camera}. Nobody should be here.`
+      : `GUARD MODE: movement detected - ${camera}. Check the area.`
+  } else if (screenFire) {
     text.textContent = 'Fire detected probably on some screen, please check it manually.'
   } else {
     const label = isFire ? 'FIRE DETECTED' : 'SMOKE DETECTED'
@@ -131,15 +153,22 @@ function showBanner(alert: AlarmAlert, submitFeedback?: FeedbackSubmitter) {
     const question = document.createElement('span')
     question.textContent = screenFire ? 'Was this warning correct?' : `Was this a real ${isFire ? 'fire' : 'smoke'}?`
     feedback.appendChild(question)
+    const noteInput = document.createElement('input')
+    noteInput.type = 'text'
+    noteInput.maxLength = 500
+    noteInput.placeholder = 'Note (optional): e.g. phone, tilted'
+    noteInput.className = 'fire-alarm-note'
+    feedback.appendChild(noteInput)
     for (const [label, caption] of [['correct', 'Correct'], ['false_alarm', 'False alarm']] as const) {
       const feedbackButton = document.createElement('button')
       feedbackButton.textContent = caption
       feedbackButton.onclick = async () => {
         feedbackButton.disabled = true
         try {
-          await submitFeedback(alert.id, label)
+          await submitFeedback(alert.id, label, noteInput.value.trim())
           question.textContent = 'Feedback saved. Thank you.'
-          feedback.querySelectorAll('button').forEach(button => button.remove())
+          feedback.querySelectorAll('button, input').forEach(element => element.remove())
+          acknowledge(true) // answering the alarm also silences it and closes the banner
         } catch (error) {
           question.textContent = error instanceof Error
             ? `Could not save feedback: ${error.message}`
@@ -152,16 +181,20 @@ function showBanner(alert: AlarmAlert, submitFeedback?: FeedbackSubmitter) {
   }
   const button = document.createElement('button')
   button.textContent = 'Acknowledge'
-  button.onclick = acknowledge
+  button.onclick = () => acknowledge(true)
   banner.append(text)
   if (feedback.childNodes.length) banner.append(feedback)
   banner.append(button)
   banner.hidden = false
   if (screenFire) ringScreenWarningBells()
   else startSiren()
+  notifyAlarm('SentinelAI alarm', text.textContent || 'Alarm')
 }
 
-function acknowledge() {
+function acknowledge(userPressed = false) {
+  // Acknowledging a guard alarm re-arms it: movement right after alarms again straight away.
+  if (userPressed && guardBannerShowing && onGuardAcknowledged) onGuardAcknowledged()
+  guardBannerShowing = false
   stopSiren()
   stopScreenBells()
   if (banner) banner.hidden = true
@@ -179,15 +212,16 @@ async function poll(fetchAlerts: Fetcher, submitFeedback: FeedbackSubmitter) {
     items.forEach(a => seenIds!.add(a.id))
     if (fresh.length) {
       const confirmedFire = fresh.find(
-        a => !isScreenFire(a) && `${a.event_type} ${a.title}`.toUpperCase().includes('FIRE'),
+        a => !isGuardAlert(a) && !isTamper(a) && !isScreenFire(a) && `${a.event_type} ${a.title}`.toUpperCase().includes('FIRE'),
       )
-      showBanner(confirmedFire || fresh.find(isScreenFire) || fresh[0], submitFeedback)
+      showBanner(confirmedFire || fresh.find(isTamper) || fresh.find(isGuardAlert) || fresh.find(isScreenFire) || fresh[0], submitFeedback)
     }
   } catch { /* the next poll will retry */ }
 }
 
-export function startFireAlarm(fetchAlerts: Fetcher, submitFeedback: FeedbackSubmitter) {
+export function startFireAlarm(fetchAlerts: Fetcher, submitFeedback: FeedbackSubmitter, guardAcknowledged?: () => void) {
   if (timer !== null) return
+  onGuardAcknowledged = guardAcknowledged || null
   void poll(fetchAlerts, submitFeedback)
   timer = window.setInterval(() => { void poll(fetchAlerts, submitFeedback) }, POLL_MS)
 }

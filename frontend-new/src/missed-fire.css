@@ -1,0 +1,64 @@
+.mf-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.mf-dialog {
+  width: min(900px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  padding: 20px;
+  color: var(--ink, #f2f0e9);
+  background: #19201e;
+  border: 1px solid var(--line, rgba(221, 230, 217, 0.2));
+  border-radius: 6px;
+}
+
+.mf-dialog h3 { margin: 0 0 6px; font-size: 18px; }
+.mf-help, .mf-status { margin: 4px 0 10px; color: var(--muted, #8c9791); font-size: 12px; }
+
+.mf-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.mf-actions { justify-content: flex-end; }
+
+.mf-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 62vh;
+  object-fit: contain;
+  background: #000;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.mf-dialog button, .mf-dialog select, .mf-note {
+  padding: 8px 12px;
+  color: var(--ink, #f2f0e9);
+  background: #222c29;
+  border: 1px solid var(--line, rgba(221, 230, 217, 0.2));
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.mf-note { width: 100%; background: #111817; }
+.mf-dialog button:disabled { opacity: 0.5; cursor: not-allowed; }
+.mf-kind.active { color: #142017; background: var(--lime, #c9ee78); border-color: transparent; }
+.mf-primary { color: #142017 !important; background: var(--lime, #c9ee78) !important; border-color: transparent !important; font-weight: 700; }
+
+.missed-fire-button {
+  height: 34px;
+  padding: 0 14px;
+  color: var(--orange, #f0a46d);
+  background: transparent;
+  border: 1px solid var(--orange, #f0a46d);
+  border-radius: 17px;
+  font: 11px var(--mono, monospace);
+  white-space: nowrap;
+}
+
+.missed-fire-button:hover { background: rgba(240, 164, 109, 0.12); }

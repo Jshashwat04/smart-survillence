@@ -6,6 +6,8 @@ import cv2
 from app.ai.pipeline.surveillance_pipeline import SurveillancePipeline
 from app.ai.detector.yolo_detector import YOLODetector
 from app.ai.detector.fire_detector import FireDetector
+from app.ai.detector.pose_detector import PoseDetector
+from app.ai.detector.screen_detector import ScreenDetector
 from app.core.config import settings
 
 logger = logging.getLogger("sentinelai.pipeline_manager")
@@ -66,6 +68,21 @@ class PipelineManager:
             self._fire_detector.load_model()
         else:
             logger.info("Fire detection disabled (FIRE_DETECTION_ENABLED=false)")
+        self._screen_detector = None
+        if settings.SCREEN_MODEL_ENABLED:
+            self._screen_detector = ScreenDetector(
+                model_path=str(settings.get_screen_model_path()),
+                confidence_threshold=settings.SCREEN_MODEL_CONFIDENCE,
+            )
+            self._screen_detector.load_model()  # one warning and stays off if weights are missing
+        self._pose_detector = None
+        if settings.POSE_ENABLED:
+            self._pose_detector = PoseDetector(
+                model_path=str(settings.get_pose_model_path()),
+                confidence_threshold=settings.POSE_CONFIDENCE_THRESHOLD,
+                inference_width=settings.POSE_INFERENCE_WIDTH,
+            )
+            self._pose_detector.load_model()  # one warning and stays off if weights are missing
         logger.info("PipelineManager initialized")
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -87,10 +104,13 @@ class PipelineManager:
         """
         if camera_db_id in self._pipelines:
             pipeline = self._pipelines[camera_db_id]
-            if pipeline.state.is_running:
-                logger.info(f"Camera {camera_id} already running")
+            if pipeline.state.is_running or pipeline.is_alive():
+                # is_alive covers the few seconds while the camera is still opening;
+                # starting again then would leak a second pipeline fighting for the webcam.
+                logger.info(f"Camera {camera_id} already running or starting")
                 return True
             # Remove stale pipeline
+            pipeline.stop()
             del self._pipelines[camera_db_id]
 
         if self._detector is None:
@@ -106,6 +126,8 @@ class PipelineManager:
             event_callback=self._event_callback,
             tracking_enabled=tracking_enabled,
             fire_detector=self._fire_detector,
+            pose_detector=self._pose_detector,
+            screen_detector=self._screen_detector,
         )
 
         self._pipelines[camera_db_id] = pipeline
@@ -139,6 +161,12 @@ class PipelineManager:
         if pipeline is None:
             return None
         return pipeline.get_jpeg_frame()
+
+    def get_raw_frame(self, camera_db_id: int):
+        """A copy of the newest untouched camera frame, or None if the camera is not running."""
+        pipeline = self._pipelines.get(camera_db_id)
+        frame = pipeline.state.last_frame if pipeline is not None else None
+        return None if frame is None else frame.copy()
 
     def get_frame_snapshot(self, camera_db_id: int) -> Tuple[int, Optional[bytes]]:
         pipeline = self._pipelines.get(camera_db_id)
@@ -180,6 +208,26 @@ class PipelineManager:
         if self._fire_detector is None:
             return "Fire detection disabled"
         return self._fire_detector.disabled_reason
+
+    @property
+    def screen_model_loaded(self) -> bool:
+        return self._screen_detector is not None and self._screen_detector.is_loaded
+
+    @property
+    def screen_model_error(self) -> Optional[str]:
+        if self._screen_detector is None:
+            return "Screen detector disabled"
+        return self._screen_detector.disabled_reason
+
+    @property
+    def pose_model_loaded(self) -> bool:
+        return self._pose_detector is not None and self._pose_detector.is_loaded
+
+    @property
+    def pose_model_error(self) -> Optional[str]:
+        if self._pose_detector is None:
+            return "Pose mapping disabled"
+        return self._pose_detector.disabled_reason
 
     @property
     def avg_inference_ms(self) -> float:

@@ -69,6 +69,21 @@ EVENT_CONFIG: Dict[str, Dict[str, str]] = {
         "title": "Smoke Detected",
         "icon": "💨",
     },
+    "GUARD_PERSON": {
+        "severity": "CRITICAL",
+        "title": "Person Detected in Guard Mode",
+        "icon": "🕵️",
+    },
+    "CAMERA_TAMPER": {
+        "severity": "CRITICAL",
+        "title": "Camera Tampering",
+        "icon": "📷",
+    },
+    "GUARD_MOTION": {
+        "severity": "HIGH",
+        "title": "Movement Detected in Guard Mode",
+        "icon": "👀",
+    },
     "OBJECT_DETECTION": {
         "severity": "LOW",
         "title": "Object Detected",

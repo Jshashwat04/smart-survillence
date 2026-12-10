@@ -1,0 +1,53 @@
+.q-panel { margin-top: 14px; }
+
+.q-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.q-card {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  min-height: 112px;
+  padding: 14px 16px;
+  border: 1px solid var(--line, rgba(221, 230, 217, 0.11));
+  border-radius: 3px;
+  background: rgba(17, 24, 23, 0.55);
+}
+.q-card.warn .q-value { color: var(--orange, #f0a46d); }
+.q-label { margin: 0; color: var(--muted, #8c9791); font-size: 11px; }
+.q-value { color: var(--ink, #f2f0e9); font-size: 28px; letter-spacing: -1px; }
+.q-detail { color: #68756e; font: 10px/1.5 var(--mono, monospace); }
+
+.q-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 12px; margin-top: 12px; }
+.q-box {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  padding: 14px 16px;
+  border: 1px solid var(--line, rgba(221, 230, 217, 0.11));
+  border-radius: 3px;
+  background: rgba(17, 24, 23, 0.55);
+}
+
+.q-bars { display: flex; align-items: flex-end; gap: 6px; height: 130px; }
+.q-col { flex: 1; display: grid; grid-template-rows: 1fr auto; gap: 4px; height: 100%; min-width: 0; }
+.q-col small { height: 12px; color: #68756e; font: 9px var(--mono, monospace); text-align: center; white-space: nowrap; }
+.q-stack { display: flex; flex-direction: column-reverse; justify-content: flex-start; height: 100%; min-height: 2px; border-bottom: 1px solid var(--line, rgba(221, 230, 217, 0.2)); }
+.q-stack i { display: block; width: 100%; min-height: 3px; }
+.q-confirmed { background: var(--lime, #c9ee78); }
+.q-false { background: var(--red, #ef7773); }
+.q-screen { background: var(--orange, #f0a46d); }
+.q-open { background: #66726c; }
+
+.q-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--muted, #8c9791); font-size: 10px; }
+.q-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.q-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; }
+
+.q-meter { height: 7px; overflow: hidden; background: #27332e; border-radius: 4px; }
+.q-meter i { display: block; height: 100%; background: var(--lime, #c9ee78); }
+
+@media (max-width: 1050px) {
+  .q-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .q-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 520px) {
+  .q-cards { grid-template-columns: 1fr; }
+}

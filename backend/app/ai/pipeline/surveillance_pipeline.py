@@ -11,11 +11,19 @@ import supervision as sv
 
 from app.ai.detector.yolo_detector import YOLODetector, DetectionResult
 from app.ai.pipeline.camera import Camera
+from app.ai.pipeline.screen_check import looks_like_big_screen, looks_like_screen_bezel
+from app.services.feedback_dataset import boxes_from_detections, save_raw_frame
 from app.ai.rules.intrusion_rule import IntrusionRule
 from app.ai.rules.loitering_rule import LoiteringRule
 from app.ai.rules.crowd_rule import CrowdRule
 from app.ai.rules.abandoned_rule import AbandonedObjectRule
 from app.ai.rules.fire_rule import FireRule, KindParams
+from app.ai.rules.guard_rule import GuardRule
+from app.ai.detector.motion_detector import MotionDetector
+from app.ai.detector.tamper_detector import TamperDetector
+from app.ai.detector.pose_detector import draw_poses
+from app.ai.detector.fire_detector import split_screen_fire
+from app.services.guard_service import guard_service
 from app.ai.evidence.capture import capture_evidence
 from app.core.config import settings
 
@@ -79,6 +87,8 @@ class SurveillancePipeline:
         event_callback,  # async callable(event_data: dict) → None
         tracking_enabled: bool = True,
         fire_detector: Optional[Any] = None,  # FireDetector or None (shared across cameras)
+        pose_detector: Optional[Any] = None,  # PoseDetector or None (shared across cameras)
+        screen_detector: Optional[Any] = None,  # ScreenDetector or None (shared across cameras)
     ):
         self.state = PipelineState(
             camera_db_id=camera_db_id,
@@ -90,6 +100,11 @@ class SurveillancePipeline:
         self.event_callback = event_callback
         self.tracking_enabled = tracking_enabled
         self.fire_detector = fire_detector
+        self.pose_detector = pose_detector
+        self.screen_detector = screen_detector
+        self._poses: List[Any] = []
+        self._poses_at = 0.0
+        self._pose_thread: Optional[threading.Thread] = None
 
         # Per-camera rule instances
         self.intrusion_rule = IntrusionRule(event_cooldown=settings.EVENT_COOLDOWN)
@@ -114,6 +129,21 @@ class SurveillancePipeline:
             min_area_fraction=settings.FIRE_MIN_AREA_FRACTION,
             cooldown=settings.FIRE_EVENT_COOLDOWN,
         )
+        # Guard mode (toggle/schedule on the dashboard): alert on people and larger movement
+        self.motion_detector = MotionDetector(min_area_fraction=settings.GUARD_MOTION_MIN_AREA_FRACTION)
+        self.guard_rule = GuardRule(
+            person_seconds=settings.GUARD_PERSON_SECONDS,
+            motion_seconds=settings.GUARD_MOTION_SECONDS,
+            cooldown=settings.GUARD_EVENT_COOLDOWN,
+        )
+        self._guard_armed_at: Optional[float] = None
+        self._guard_epoch = 0
+        self.tamper_detector = TamperDetector(
+            hold_seconds=settings.TAMPER_HOLD_SECONDS,
+            cooldown_seconds=settings.TAMPER_EVENT_COOLDOWN,
+        )
+        self._tamper_epoch = 0
+        self._guard_thread: Optional[threading.Thread] = None
         # Latest fire/smoke boxes for drawing; they expire so old boxes never linger
         self._fire_detections: List[DetectionResult] = []
         self._fire_detections_at = 0.0
@@ -150,6 +180,10 @@ class SurveillancePipeline:
         )
         self._thread.start()
         logger.info(f"Pipeline started for camera {self.state.camera_id}")
+
+    def is_alive(self) -> bool:
+        """True while the pipeline thread exists, including while the camera is still opening."""
+        return self._thread is not None and self._thread.is_alive()
 
     def stop(self) -> None:
         """Signal the pipeline to stop and wait for thread exit."""
@@ -257,6 +291,21 @@ class SurveillancePipeline:
             daemon=True,
         )
         self._detector_thread.start()
+        self._guard_thread = threading.Thread(
+            target=self._guard_loop,
+            args=(camera,),
+            name=f"guard-{self.state.camera_id}",
+            daemon=True,
+        )
+        self._guard_thread.start()
+        if self.pose_detector is not None and self.pose_detector.is_loaded:
+            self._pose_thread = threading.Thread(
+                target=self._pose_loop,
+                args=(camera,),
+                name=f"pose-{self.state.camera_id}",
+                daemon=True,
+            )
+            self._pose_thread.start()
 
         last_frame_sequence = 0
         display_times: Deque[float] = deque(maxlen=30)
@@ -316,6 +365,10 @@ class SurveillancePipeline:
                 self._detector_thread.join(timeout=5.0)
                 if self._detector_thread.is_alive():
                     logger.warning("Detector thread did not stop promptly for %s", self.state.camera_id)
+            if self._guard_thread and self._guard_thread.is_alive():
+                self._guard_thread.join(timeout=5.0)
+            if self._pose_thread and self._pose_thread.is_alive():
+                self._pose_thread.join(timeout=5.0)
             self._camera = None
             self.state.is_running = False
             logger.info("Pipeline thread exiting for camera %s", self.state.camera_id)
@@ -468,6 +521,159 @@ class SurveillancePipeline:
             )
         return tracked_detections
 
+    def _fresh_detections(self) -> List[DetectionResult]:
+        """Latest model detections, or none if they are too old to trust."""
+        with self._detection_lock:
+            if time.monotonic() - self._detection_results_at > 0.6:
+                return []
+            return list(self.state.current_detections)
+
+    def _pose_loop(self, camera: Camera) -> None:
+        """Body-point mapping on its own thread at POSE_FPS; never blocks the preview."""
+        period = 1.0 / settings.POSE_FPS
+        last_sequence = 0
+        try:
+            while not self._stop_event.is_set():
+                sequence, frame = camera.get_latest_frame()
+                if frame is None or sequence == last_sequence:
+                    if camera.error_message:
+                        break
+                    self._stop_event.wait(0.01)
+                    continue
+                last_sequence = sequence
+                started = time.perf_counter()
+                poses = self.pose_detector.detect(frame)
+                with self._detection_lock:
+                    self._poses = poses
+                    self._poses_at = time.monotonic()
+                spare = period - (time.perf_counter() - started)
+                if spare > 0:
+                    self._stop_event.wait(spare)
+        except Exception as exc:
+            logger.error("Pose loop error (%s): %s", self.state.camera_id, exc, exc_info=True)
+
+    def _guard_loop(self, camera: Camera) -> None:
+        """Guard checks run on their own thread, faster than the AI model, so quick movement is not missed."""
+        period = 1.0 / settings.GUARD_CHECK_FPS
+        last_sequence = 0
+        try:
+            while not self._stop_event.is_set():
+                sequence, frame = camera.get_latest_frame()
+                if frame is None or sequence == last_sequence:
+                    if camera.error_message:
+                        break
+                    self._stop_event.wait(0.005)
+                    continue
+                last_sequence = sequence
+                started = time.perf_counter()
+                self._evaluate_tamper(frame)
+                self._evaluate_guard(frame, self._fresh_detections())
+                spare = period - (time.perf_counter() - started)
+                if spare > 0:
+                    self._stop_event.wait(spare)
+        except Exception as exc:
+            logger.error("Guard loop error (%s): %s", self.state.camera_id, exc, exc_info=True)
+
+    @staticmethod
+    def _object_near_motion(box, detections: List[DetectionResult]) -> Optional[str]:
+        """Name of a detected object (chair, bottle...) that the movement overlaps, if any."""
+        cx, cy = (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0
+        for detection in detections:
+            if detection.class_name == "person":
+                continue
+            x1, y1, x2, y2 = detection.bbox
+            if x1 <= cx <= x2 and y1 <= cy <= y2:
+                return detection.class_name
+        return None
+
+    def _evaluate_tamper(self, frame: np.ndarray) -> None:
+        """Camera tamper check (covered / blurred / moved); runs whenever the camera runs."""
+        if not settings.TAMPER_ENABLED:
+            return
+        try:
+            if guard_service.rearm_epoch() != self._tamper_epoch:
+                self._tamper_epoch = guard_service.rearm_epoch()
+                self.tamper_detector.clear_cooldowns()  # operator acknowledged
+            alert = self.tamper_detector.check(time.monotonic(), frame)
+            if alert is None:
+                return
+            self._fire_event(
+                event_type="CAMERA_TAMPER",
+                severity="CRITICAL",
+                description=alert.detail,
+                frame=frame,
+                detections=[],
+                extra={"tamper_kind": alert.kind},
+            )
+        except Exception as exc:
+            logger.warning("Tamper check error (%s): %s", self.state.camera_id, exc)
+
+    def _evaluate_guard(self, frame: np.ndarray, detections: List[DetectionResult]) -> None:
+        """Guard mode: while armed, alert on any person and on larger movement."""
+        try:
+            status = guard_service.status()
+        except Exception as exc:
+            logger.warning("Guard status unavailable (%s): %s", self.state.camera_id, exc)
+            return
+
+        now = time.monotonic()
+        epoch = guard_service.rearm_epoch()
+        if epoch != self._guard_epoch:
+            self._guard_epoch = epoch
+            self.guard_rule.clear_cooldowns()  # operator acknowledged: alarm again on the next sighting
+        if not status["active"]:
+            if self._guard_armed_at is not None:
+                self._guard_armed_at = None
+                self.guard_rule.reset()
+                self.motion_detector.reset()
+            return
+
+        config = status["config"]
+        if self._guard_armed_at is None:
+            self._guard_armed_at = now
+            self.guard_rule.reset()
+            self.motion_detector.reset()
+            logger.info("Guard mode armed on %s (%s)", self.state.camera_id, status["reason"])
+
+        motion_boxes = self.motion_detector.detect(frame) if config["detect_motion"] else []
+        if now - self._guard_armed_at < settings.GUARD_WARMUP_SECONDS:
+            return  # let the background model settle first
+
+        persons = [d for d in detections if d.class_name == "person"] if config["detect_people"] else []
+        for alert in self.guard_rule.check(now, [d.bbox for d in persons], motion_boxes):
+            extra = {
+                "guard_reason": status["reason"],
+                "duration_seconds": round(alert.duration, 1),
+            }
+            if alert.kind == "person":
+                self._fire_event(
+                    event_type="GUARD_PERSON",
+                    severity="CRITICAL",
+                    description="Person detected while Guard mode is on",
+                    frame=frame,
+                    detections=list(detections),
+                    detection=persons[0] if persons else None,
+                    extra=extra,
+                )
+                continue
+
+            near = self._object_near_motion(alert.box, detections) if alert.box else None
+            description = "Movement detected while Guard mode is on"
+            if near:
+                description += f" (near a {near})"
+            shown = list(detections)
+            if alert.box:
+                shown.append(DetectionResult("motion", 1.0, list(alert.box)))
+                extra["motion_box"] = [round(v) for v in alert.box]
+            self._fire_event(
+                event_type="GUARD_MOTION",
+                severity="HIGH",
+                description=description,
+                frame=frame,
+                detections=shown,
+                extra=extra,
+            )
+
     def _maybe_check_fire(self, frame: np.ndarray, detections: List[DetectionResult]) -> None:
         """Run the fire/smoke model at most once per FIRE_CHECK_INTERVAL seconds."""
         if self.fire_detector is None:
@@ -488,8 +694,9 @@ class SurveillancePipeline:
             self._fire_detections_at = now
 
         h, w = frame.shape[:2]
+        rule_input, _ = split_screen_fire(fire_detections)
         for alert in self.fire_rule.check(
-            fire_detections,
+            rule_input,
             w,
             h,
             now=now,
@@ -500,8 +707,50 @@ class SurveillancePipeline:
                 self._screen_device_for_fire(alert.detection, detections)
                 if is_fire else None
             )
+            if is_fire and screen_device is None and getattr(alert.detection, "from_screen_model", False):
+                # The fire model itself says this is fire on a screen (its screen_fire class).
+                screen_device = DetectionResult(
+                    class_name="screen (model)",
+                    confidence=alert.detection.confidence,
+                    bbox=list(alert.detection.bbox),
+                )
+            if is_fire and screen_device is None and self.screen_detector is not None:
+                try:
+                    found_screen = self.screen_detector.screen_around(frame, alert.detection.bbox)
+                except Exception as exc:
+                    logger.warning("Screen detector error (%s): %s", self.state.camera_id, exc)
+                    found_screen = None
+                if found_screen is not None:
+                    screen_device = DetectionResult(
+                        class_name=f"screen ({found_screen.class_name})",
+                        confidence=found_screen.confidence,
+                        bbox=list(found_screen.bbox),
+                    )
             if is_fire and screen_device is None:
                 screen_device = self._screen_device_from_fire_crop(frame, alert.detection)
+            if (
+                is_fire
+                and screen_device is None
+                and settings.SCREEN_BEZEL_CHECK_ENABLED
+                and looks_like_screen_bezel(frame, alert.detection.bbox)
+            ):
+                # The detector did not name a device, but straight bezel edges frame the fire.
+                screen_device = DetectionResult(
+                    class_name="screen (bezel)",
+                    confidence=alert.detection.confidence,
+                    bbox=list(alert.detection.bbox),
+                )
+            if (
+                is_fire
+                and screen_device is None
+                and settings.SCREEN_BIG_CHECK_ENABLED
+                and looks_like_big_screen(frame, alert.detection.bbox)
+            ):
+                screen_device = DetectionResult(
+                    class_name="screen (close-up)",
+                    confidence=alert.detection.confidence,
+                    bbox=list(alert.detection.bbox),
+                )
             screen_suspected = screen_device is not None
             if screen_suspected:
                 event_type = "SCREEN_FIRE_SUSPECTED"
@@ -530,6 +779,11 @@ class SurveillancePipeline:
             if screen_device is not None:
                 extra["screen_suspected"] = True
                 extra["screen_class"] = screen_device.class_name
+            raw_frame_path = save_raw_frame(frame, self.state.camera_id, event_type)
+            if raw_frame_path:
+                extra["raw_frame"] = raw_frame_path
+                extra["frame_size"] = [w, h]
+                extra["boxes"] = boxes_from_detections(fire_detections, alert.kind, w, h)
             self._fire_event(
                 event_type=event_type,
                 severity=severity,
@@ -554,8 +808,8 @@ class SurveillancePipeline:
 
         center_x = (fire_x1 + fire_x2) / 2
         center_y = (fire_y1 + fire_y2) / 2
-        crop_width = fire_width * 4
-        crop_height = fire_height * 4
+        crop_width = fire_width * settings.SCREEN_CROP_SCALE
+        crop_height = fire_height * settings.SCREEN_CROP_SCALE
         left = max(0, int(center_x - crop_width / 2))
         top = max(0, int(center_y - crop_height / 2))
         right = min(frame_width, int(center_x + crop_width / 2))
@@ -563,7 +817,10 @@ class SurveillancePipeline:
         if right <= left or bottom <= top:
             return None
 
-        crop_detections = self.detector.detect(frame[top:bottom, left:right])
+        crop_detections = self.detector.detect(
+            frame[top:bottom, left:right],
+            confidence_threshold=settings.SCREEN_CROP_CONFIDENCE,
+        )
         restored_detections = [
             DetectionResult(
                 class_name=detection.class_name,
@@ -795,6 +1052,11 @@ class SurveillancePipeline:
             ly = max(y1 - 6, lh + 4)
             cv2.rectangle(annotated, (x1, ly - lh - 4), (x1 + lw + 4, ly + 2), color, -1)
             cv2.putText(annotated, label, (x1 + 2, ly - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1)
+
+        with self._detection_lock:
+            fresh_poses = list(self._poses) if time.monotonic() - self._poses_at < 1.0 else []
+        if fresh_poses and settings.POSE_DRAW_OVERLAY:
+            draw_poses(annotated, fresh_poses)
 
         # HUD: camera ID, display FPS, inference duration, and detection count
         fps = self.state.fps if display_fps is None else display_fps

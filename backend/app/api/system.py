@@ -70,6 +70,18 @@ def system_health(db: Session = Depends(get_db), _=Depends(get_current_user)):
             "path": app_settings.FIRE_MODEL_PATH,
             "error": None if pipeline_manager.fire_model_loaded else pipeline_manager.fire_model_error,
         },
+        "screen_model": {
+            "enabled": app_settings.SCREEN_MODEL_ENABLED,
+            "loaded": pipeline_manager.screen_model_loaded,
+            "path": app_settings.SCREEN_MODEL_PATH,
+            "error": None if pipeline_manager.screen_model_loaded else pipeline_manager.screen_model_error,
+        },
+        "pose_model": {
+            "enabled": app_settings.POSE_ENABLED,
+            "loaded": pipeline_manager.pose_model_loaded,
+            "path": app_settings.POSE_MODEL_PATH,
+            "error": None if pipeline_manager.pose_model_loaded else pipeline_manager.pose_model_error,
+        },
         "active_pipelines": pipeline_manager.active_camera_count,
         "cameras": camera_statuses,
         "system": {

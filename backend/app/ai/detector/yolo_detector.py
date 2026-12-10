@@ -121,8 +121,15 @@ class YOLODetector:
     def load_error(self) -> Optional[str]:
         return self._load_error
 
-    def detect(self, frame: np.ndarray) -> List[DetectionResult]:
-        """Run object detection without tracking."""
+    def detect(
+        self,
+        frame: np.ndarray,
+        confidence_threshold: Optional[float] = None,
+    ) -> List[DetectionResult]:
+        """Run object detection without tracking.
+
+        confidence_threshold overrides the default for this one call.
+        """
         if not self._model_loaded:
             if not self.load_model():
                 return []
@@ -131,7 +138,7 @@ class YOLODetector:
             with self._inference_lock:
                 results = self._model.predict(
                     frame,
-                    conf=self.confidence_threshold,
+                    conf=self.confidence_threshold if confidence_threshold is None else confidence_threshold,
                     iou=self.iou_threshold,
                     imgsz=self.inference_width,
                     device=self._device,

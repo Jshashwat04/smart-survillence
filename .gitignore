@@ -9,6 +9,7 @@
 *.sqlite3
 media/
 backend/media/
+datasets/
 backend/logs/
 logs/
 
@@ -39,3 +40,5 @@ CLAUDE.md
 # Operating-system files
 Thumbs.db
 .DS_Store
+colab_upload/
+colab_upload.zip

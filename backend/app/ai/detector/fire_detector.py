@@ -19,11 +19,46 @@ def normalize_fire_class(name: str) -> Optional[str]:
     is ignored by the fire detector.
     """
     cleaned = str(name).strip().lower().replace("_", " ").replace("-", " ")
+    if "screen" in cleaned or "fake" in cleaned:
+        return "screen_fire"  # fire shown on a phone/laptop/TV: never a real fire
     if "smoke" in cleaned:
         return "smoke"
     if "fire" in cleaned or "flame" in cleaned:
         return "fire"
     return None
+
+
+def _iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def split_screen_fire(detections: List[DetectionResult]):
+    """Prepare model output for the fire rule when the model has a screen_fire class.
+
+    Returns (rule_input, screen_count): screen_fire boxes are passed on as "fire" hits marked
+    with from_screen_model=True (so the yellow screen warning still appears); a plain fire
+    box that mostly overlaps a similar-or-stronger screen_fire box is dropped.
+    """
+    screens = [d for d in detections if d.class_name == "screen_fire"]
+    if not screens:
+        return list(detections), 0
+    rule_input: List[DetectionResult] = []
+    for det in detections:
+        if det.class_name == "screen_fire":
+            converted = DetectionResult("fire", det.confidence, list(det.bbox), det.track_id, det.class_id)
+            converted.from_screen_model = True  # survives in the rule's history
+            rule_input.append(converted)
+        elif det.class_name == "fire" and any(
+            _iou(det.bbox, s.bbox) > 0.4 and s.confidence >= 0.8 * det.confidence for s in screens
+        ):
+            continue
+        else:
+            rule_input.append(det)
+    return rule_input, len(screens)
 
 
 class FireDetector:

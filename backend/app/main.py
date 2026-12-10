@@ -82,7 +82,7 @@ app.add_middleware(
 )
 
 # ── API Routers ────────────────────────────────────────────────────────────────
-from app.api import auth, cameras, zones, events, alerts, analytics, system, surveillance  # noqa: E402
+from app.api import auth, cameras, zones, events, alerts, analytics, system, surveillance, feedback, guard  # noqa: E402
 
 app.include_router(auth.router, prefix="/api")
 app.include_router(cameras.router, prefix="/api")
@@ -92,6 +92,8 @@ app.include_router(alerts.router, prefix="/api")
 app.include_router(analytics.router, prefix="/api")
 app.include_router(system.router, prefix="/api")
 app.include_router(surveillance.router, prefix="/api")
+app.include_router(feedback.router, prefix="/api")
+app.include_router(guard.router, prefix="/api")
 
 # ── Static Files ───────────────────────────────────────────────────────────────
 try:

@@ -1,4 +1,4 @@
-﻿from pydantic import BaseModel
+﻿from pydantic import BaseModel, Field
 from typing import Literal, Optional
 from datetime import datetime
 
@@ -29,3 +29,4 @@ class AlertAcknowledge(BaseModel):
 
 class AlertFeedback(BaseModel):
     label: Literal["correct", "false_alarm"]
+    note: Optional[str] = Field(default=None, max_length=500)
