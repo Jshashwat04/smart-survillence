@@ -1,0 +1,66 @@
+/* Wider page so camera feeds can use the space */
+.main-content {
+  width: min(100%, 1880px);
+}
+
+/* Overview: give the feeds most of the width, alerts a fixed side column */
+.content-grid {
+  grid-template-columns: minmax(0, 1fr) 340px;
+}
+
+/* Every feed uses a 16:9 frame; the image is never cropped */
+.camera-preview {
+  aspect-ratio: 16 / 9;
+  min-height: 0;
+}
+
+.camera-preview img,
+.camera-grid .camera-preview img {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+  background: #0d1210;
+}
+
+.camera-grid .camera-preview {
+  min-height: 0;
+}
+
+/* Cameras page: two larger feeds per row instead of three */
+.camera-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* One camera: fill the available height */
+.camera-list.single-camera,
+.camera-grid.single-camera {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.camera-list.single-camera .camera-preview,
+.camera-grid.single-camera .camera-preview {
+  aspect-ratio: auto;
+  height: min(78vh, 900px);
+  min-height: 420px;
+}
+
+@media (max-width: 1280px) {
+  .content-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 1050px) {
+  .camera-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 720px) {
+  .camera-list.single-camera .camera-preview,
+  .camera-grid.single-camera .camera-preview {
+    height: min(60vh, 460px);
+    min-height: 260px;
+  }
+}

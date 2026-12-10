@@ -1,0 +1,41 @@
+# Secrets and local configuration
+**/.env
+**/.env.*
+!**/.env.example
+
+# Local data and surveillance evidence
+*.db
+*.sqlite
+*.sqlite3
+media/
+backend/media/
+backend/logs/
+logs/
+
+# Model weights and exported inference engines
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.engine
+models/*.torchscript
+
+# Python environments, bytecode, and test caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Frontend dependencies and generated output
+node_modules/
+frontend-new/dist/
+
+# Local editor/assistant settings
+.claude/
+CLAUDE.md
+.vscode/
+
+# Operating-system files
+Thumbs.db
+.DS_Store

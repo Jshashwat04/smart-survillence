@@ -1,0 +1,87 @@
+.fire-alarm-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 28px;
+  color: #fff;
+  font-size: 1.25rem;
+  font-weight: 700;
+  background: #c40000;
+  animation: fire-alarm-flash 0.7s steps(1) infinite;
+  flex-wrap: wrap;
+}
+
+.fire-alarm-banner[hidden] { display: none; }
+
+.fire-alarm-banner.screen-fire-warning {
+  color: #2b2100;
+  background: #ffd54f;
+  animation: none;
+}
+
+.fire-alarm-banner button {
+  padding: 10px 22px;
+  border: 2px solid #fff;
+  border-radius: 8px;
+  background: #fff;
+  color: #c40000;
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.fire-alarm-banner.screen-fire-warning button {
+  border-color: #6d5700;
+  color: #4a3b00;
+}
+
+.fire-alarm-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.85rem;
+}
+
+.fire-alarm-feedback button {
+  padding: 8px 12px;
+  font-size: 0.85rem;
+}
+
+.fire-alarm-feedback button:disabled {
+  cursor: wait;
+  opacity: 0.7;
+}
+
+.alert-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.alert-feedback-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.feedback-status {
+  color: #aab5ae;
+  font-size: 9px;
+}
+
+@keyframes fire-alarm-flash {
+  0% { background: #c40000; }
+  50% { background: #ff5a1f; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fire-alarm-banner { animation: none; }
+}
